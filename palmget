@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""palmget: find, download and install Palm OS applications from palmdb.net.
+
+  palmget categories
+  palmget list games-board
+  palmget search freecell
+  palmget show acid-freecell
+  palmget get acid-freecell --file AcidFreecell.prc -d downloads/
+  palmget install ereader --file Palm_eReader_EN_2.6.3.prc --ssh n900
+"""
+import argparse
+import fnmatch
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import palmdb  # noqa: E402
+
+PHONE_DIR = "/home/user/MyDocs/palm"       # the pumpkinos package installs what it finds here at its start
+
+
+def choose(items, label, pick, what):
+    """The items matching the glob patterns in `pick`, or asked for on the terminal when there is more than one."""
+    if pick:
+        chosen = [i for i in items if any(fnmatch.fnmatch(label(i).lower(), p.lower()) or p.lower() == label(i).lower() for p in pick)]
+        if not chosen:
+            raise palmdb.PalmDBError("no %s matches %s" % (what, " ".join(pick)))
+        return chosen
+    if len(items) == 1:
+        return items
+    for number, item in enumerate(items, 1):
+        print("%3d  %s" % (number, label(item)))
+    if not sys.stdin.isatty():
+        raise palmdb.PalmDBError("more than one %s, name it" % what)
+    answer = input("which %s? (numbers, or all; empty cancels) " % what).split()
+    if answer == ["all"]:
+        return items
+    try:
+        chosen = [items[int(a) - 1] for a in answer if int(a) > 0]
+    except (ValueError, IndexError):
+        raise palmdb.PalmDBError("not in the list: %s" % " ".join(answer)) from None
+    if not chosen:
+        raise palmdb.PalmDBError("nothing chosen")
+    return chosen
+
+
+def print_apps(apps):
+    for app in apps:
+        print("%-40s %s" % (app.slug, app.name))
+    if not apps:
+        print("nothing found")
+
+
+def send(paths, host):
+    subprocess.run(["ssh", host, "mkdir -p " + shlex.quote(PHONE_DIR)], check=True)
+    subprocess.run(["scp", "-q"] + paths + ["%s:%s/" % (host, PHONE_DIR)], check=True)
+
+
+def install(client, args):
+    app, files = client.app(args.app)
+    usable = [f for f in files if f.name.lower().endswith(palmdb.DATABASE_SUFFIXES + (".zip",))]
+    if not usable:
+        raise palmdb.PalmDBError("%s has no .prc, .pdb or .zip file" % app.name)
+    target = args.to or (None if args.ssh else PHONE_DIR if os.path.isdir("/opt/pumpkinos") else None)
+    if not target and not args.ssh:
+        raise palmdb.PalmDBError("say where to install: --to DIRECTORY or --ssh HOST")
+    for file in choose(usable, lambda f: f.name, args.file, "file"):
+        with tempfile.TemporaryDirectory(prefix="palmget-") as work:
+            path = client.download(file, os.path.join(work, "download"))
+            found = palmdb.databases(path)
+            if not found:
+                raise palmdb.PalmDBError("no Palm database in %s" % file.name)
+            names = choose(sorted(found), str, args.pick, "database")
+            if args.ssh:
+                send(palmdb.save_databases(found, names, os.path.join(work, "out")), args.ssh)
+                where = "%s:%s" % (args.ssh, PHONE_DIR)
+            else:
+                palmdb.save_databases(found, names, target)
+                where = target
+            for name in names:
+                print("installed %s -> %s" % (palmdb.safe_name(name), where))
+    print("restart PumpkinOS to see it")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="palmget", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("categories", help="list the categories")
+    one = commands.add_parser("list", help="applications of a category")
+    one.add_argument("category")
+    one = commands.add_parser("search", help="search the site")
+    one.add_argument("words", nargs="+")
+    one = commands.add_parser("show", help="description and files of an application")
+    one.add_argument("app")
+    one = commands.add_parser("get", help="download files of an application")
+    one.add_argument("app")
+    one.add_argument("--file", action="append", help="file name or pattern (repeatable)")
+    one.add_argument("-d", "--directory", default=".")
+    one = commands.add_parser("install", help="put the Palm databases where PumpkinOS takes them")
+    one.add_argument("app")
+    one.add_argument("--file", action="append", help="file name or pattern on the site (repeatable)")
+    one.add_argument("--pick", action="append", help="database inside an archive, name or pattern (repeatable; '*' takes all)")
+    where = one.add_mutually_exclusive_group()
+    where.add_argument("--to", help="a directory (default on the phone: %s)" % PHONE_DIR)
+    where.add_argument("--ssh", metavar="HOST", help="copy to the phone over ssh")
+    args = parser.parse_args(argv)
+
+    client = palmdb.Client()
+    try:
+        if args.command == "categories":
+            print("\n".join(client.categories()))
+        elif args.command == "list":
+            print_apps(client.category(args.category))
+        elif args.command == "search":
+            print_apps(client.search(" ".join(args.words)))
+        elif args.command == "show":
+            app, files = client.app(args.app)
+            print("%s\n\n%s\n" % (app.name, app.description))
+            for f in files:
+                print("%-12s %6s  %s" % (f.version, f.size, f.name))
+        elif args.command == "get":
+            app, files = client.app(args.app)
+            for file in choose(files, lambda f: f.name, args.file, "file"):
+                print(client.download(file, args.directory))
+        else:
+            install(client, args)
+    except (palmdb.PalmDBError, subprocess.CalledProcessError, OSError) as error:
+        print("palmget: %s" % error, file=sys.stderr)
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        print(file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
