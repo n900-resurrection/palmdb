@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import catalog  # noqa: E402
 import palmdb  # noqa: E402
 
 PHONE_DIR = "/home/user/MyDocs/palm"       # the pumpkinos package installs what it finds here at its start
@@ -68,7 +69,8 @@ def install(client, args):
     if not target and not args.ssh:
         raise palmdb.PalmDBError("say where to install: --to DIRECTORY or --ssh HOST")
     for file in choose(usable, lambda f: f.name, args.file, "file"):
-        with tempfile.TemporaryDirectory(prefix="palmget-") as work:
+        os.makedirs(client.cache_dir, exist_ok=True)                       # not /tmp, which has 1 MB on the phone
+        with tempfile.TemporaryDirectory(prefix="palmget-", dir=client.cache_dir) as work:
             path = client.download(file, os.path.join(work, "download"))
             found = palmdb.databases(path)
             if not found:
@@ -78,7 +80,8 @@ def install(client, args):
                 send(palmdb.save_databases(found, names, os.path.join(work, "out")), args.ssh)
                 where = "%s:%s" % (args.ssh, PHONE_DIR)
             else:
-                palmdb.save_databases(found, names, target)
+                saved = palmdb.save_databases(found, names, target)
+                catalog.Catalog(client).record_installed(app.slug, [os.path.basename(p) for p in saved])
                 where = target
             for name in names:
                 print("installed %s -> %s" % (palmdb.safe_name(name), where))

@@ -1,0 +1,387 @@
+#!/opt/python3/bin/python3
+"""palmdb-hildon: browse palmdb.net on the N900 (Python 3 + hildonlite) and install applications for PumpkinOS.
+
+The list of applications is kept in SQLite (catalog.py): it is there at once and can be searched without the network. A tap on an application shows its
+description and files, a tap on a file downloads it and puts the Palm databases into MyDocs/palm, where PumpkinOS takes them at its next start."""
+import ctypes
+import gettext
+import os
+import sys
+import tempfile
+import threading
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+try:
+    import hildonlite as hl
+except ImportError:                       # in the repository: the copy of hildonlite next to this application
+    sys.path.insert(0, os.path.join(HERE, "..", "hildonlite"))
+    import hildonlite as hl
+import catalog
+import palmdb
+
+_ = gettext.gettext
+KEY_RETURN = 0xff0d
+PAGE = 50                                  # rows added to the list at once: a long ListStore is slow on the phone
+TARGET = os.environ.get("PALMDB_TARGET") or "/home/user/MyDocs/palm"
+MARK = "√ "                                 # installed (the Nokia fonts have no check mark; this one is in them)
+MYDOCS = "/home/user/MyDocs"
+PICTURE = (250, 390)                       # room for the preview on the page of an application
+ABOUT = _("PalmDB\nPalm OS applications from palmdb.net for PumpkinOS. They are installed into %s.\n"
+          "PalmDB calls its files abandonware, which is not a licence: download only what you want to use.")
+
+
+def short(text, n):
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+class Task:
+    """One call in a thread: poll() -> (done, result, error text). GTK is only touched by the main thread."""
+
+    def __init__(self, fn):
+        self._r = (False, None, None)
+        threading.Thread(target=self._run, args=(fn,), daemon=True).start()
+
+    def _run(self, fn):
+        try:
+            self._r = (True, fn(), None)
+        except Exception as error:                  # shown to the user, not a crash of the window
+            self._r = (True, None, str(error) or error.__class__.__name__)
+
+    def poll(self):
+        return self._r
+
+
+def preview_dir(cache_dir):
+    """Previews go to the big partition of the phone, in a hidden folder so that the gallery does not show them. In USB mass storage mode MyDocs is not
+    mounted: then they stay in the cache instead of filling the folder underneath."""
+    if os.environ.get("PALMDB_PREVIEWS"):
+        return os.environ["PALMDB_PREVIEWS"]
+    if os.path.ismount(MYDOCS):
+        return os.path.join(MYDOCS, ".palmdb", "previews")
+    return os.path.join(cache_dir, "previews")
+
+
+def picture(path, width, height):
+    """A GtkImage of a file scaled into width x height, None when it cannot be read."""
+    load = hl._fn("pix", "gdk_pixbuf_new_from_file_at_size", ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p)
+    pix = load(path.encode(), width, height, None)
+    if not pix:
+        return None
+    image = hl.Widget(hl._fn("gtk", "gtk_image_new_from_pixbuf", ctypes.c_void_p, ctypes.c_void_p)(pix))
+    hl._fn("gobj", "g_object_unref", None, ctypes.c_void_p)(pix)                  # the image holds its own reference
+    return image
+
+
+def main():
+    client = palmdb.Client()
+    try:                                   # a program started from the menu has no terminal: errors go to a log
+        os.makedirs(client.cache_dir, exist_ok=True)
+        sys.stderr = open(os.path.join(client.cache_dir, "hildon.log"), "w", buffering=1)
+    except OSError:
+        pass
+    if not hl.init():
+        sys.exit("no X display")
+    store = catalog.Catalog(client)
+    client.prune_pages()
+    st = {"task": None, "queue": [], "rows": [], "more": False, "category": None, "installed": False, "query": "", "shown": PAGE, "names": []}
+
+    win = hl.Window(_("PalmDB"))
+    root = hl.VBox(spacing=4)
+    bar = hl.HBox(spacing=4)
+    picker_box = hl.HBox()
+    entry = hl.Entry("")
+    go = hl.Button(_("Search"), size=hl.FINGER)
+    go.set_size_request(170, -1)
+    bar.add(picker_box)
+    bar.add(entry, expand=True)
+    bar.add(go)
+    root.add(bar)
+    status = hl.Label("", xalign=0.0)
+    root.add(status)
+    model = hl.ListStore(1)
+    view = hl.ListView(model)
+    area = hl.PannableArea()
+    area.add(view)
+    root.add(area, expand=True)
+    win.add(root)
+
+    # ---- one job at a time (the client keeps a pause between two requests), the others wait in a queue ----
+    def run(message, fn, done, quiet=False):
+        st["queue"].append((message, fn, done, quiet))
+        start_next()
+
+    def start_next():
+        if st["task"] or not st["queue"]:
+            return
+        message, fn, done, quiet = st["queue"].pop(0)
+        if message:
+            status.set_text(message)
+        st["task"] = (Task(fn), done, quiet)
+
+    def poll():
+        if st["task"]:
+            task, done, quiet = st["task"]
+            finished, result, error = task.poll()
+            if finished:
+                st["task"] = None
+                show_status()
+                if not error:
+                    done(result)
+                elif quiet:
+                    print(error, file=sys.stderr)
+                else:
+                    hl.info(win, _("It did not work: %s") % error)
+                start_next()
+        return True
+
+    # ---- the list ----
+    def show_status():
+        if st["task"]:
+            return
+        if st["installed"]:
+            text = _("Installed: %d") % len(st["rows"])
+        elif st["category"]:
+            text = _("%s: %d applications") % (st["category"], len(st["rows"]))
+            if st["more"]:
+                text += " " + _("(more on the site)")
+        elif st["query"]:
+            text = _("Found: %d") % len(st["rows"])
+        else:
+            text = _("%d applications") % store.count()
+        status.set_text(text)
+
+    def line(row, have):
+        slug, name, description = row
+        return (MARK if slug in have else "") + name + ("\n" + short(description, 90) if description else "")
+
+    def fill():
+        have = set(store.installed_files(TARGET).values())
+        model.clear()
+        for row in st["rows"]:
+            model.append([line(row, have)])
+        if st["more"]:
+            model.append([_("More…")])
+        show_status()
+
+    def refresh():
+        if st["installed"]:
+            st["rows"], st["more"] = store.installed_apps(TARGET), False
+        elif st["category"]:
+            st["rows"], st["more"] = store.category_apps(st["category"])
+        else:
+            found = store.search(st["query"], limit=st["shown"] + 1)
+            st["more"], st["rows"] = len(found) > st["shown"], found[:st["shown"]]
+        fill()
+
+    def load_more():
+        if not st["category"]:
+            st["shown"] += PAGE
+            refresh()
+            return
+        name = st["category"]
+        run(_("Loading %s…") % name, lambda: store.load_page(name), lambda _r: refresh())
+
+    def show_category(name, installed=False):
+        st["category"], st["installed"], st["query"], st["shown"] = name, installed, "", PAGE
+        entry.set_text("")
+        refresh()
+        if name and not st["rows"]:
+            load_more()
+
+    def search(_w=None):
+        st["category"], st["installed"], st["query"], st["shown"] = None, False, entry.get_text().strip(), PAGE
+        if st.get("picker"):
+            st["picker"].set_active(0)
+        refresh()
+
+    def category_picked(picker):
+        index = picker.get_active()
+        installed = index == 1
+        name = st["names"][index - 2] if index > 1 else None
+        if name != st["category"] or installed != st["installed"]:
+            show_category(name, installed)
+
+    def make_picker():
+        st["names"] = store.categories()
+        if st["names"] and not st.get("picker"):
+            picker = hl.PickerButton(_("Category"), [_("All"), _("Installed")] + st["names"], 0, category_picked)
+            picker.set_size_request(250, -1)
+            picker_box.add(picker)
+            picker_box.show()
+            st["picker"] = picker
+
+    def row_tapped(_w):
+        i = view._current
+        if i is None:
+            return
+        if i < len(st["rows"]):
+            app_window(st["rows"][i][0], st["rows"][i][1])
+        elif st["more"]:
+            load_more()
+
+    # ---- one application ----
+    def app_window(slug, title):
+        """The preview, the description and the files, a view of its own on the window stack (Back returns)."""
+        holder = {"files": [], "alive": True}
+        w = hl.Window(short(title, 34), quit_on_close=False, on_destroy=lambda _w: holder.update(alive=False))
+        columns = hl.HBox(spacing=8)
+        left = hl.VBox()
+        columns.add(left)
+        box = hl.VBox(spacing=4)
+        label = hl.Label(_("Loading…"), wrap=True, xalign=0.0)
+        label.set_size_request(770, -1)
+        text_area = hl.PannableArea()
+        text_area.add_viewport(label)
+        text_area.set_size_request(-1, 170)
+        box.add(text_area)
+        files_model = hl.ListStore(1)
+        files_view = hl.ListView(files_model)
+        files_area = hl.PannableArea()
+        files_area.add(files_view)
+        box.add(files_area, expand=True)
+        columns.add(box, expand=True)
+        w.add(columns)
+
+        def fill_files():
+            have = store.installed_files(TARGET)
+            files_model.clear()
+            for f in holder["files"]:
+                mine = f.name in have
+                info = "  ".join(x for x in (f.version, f.size, _("installed") if mine else "") if x)
+                files_model.append(["%s%s\n%s" % (MARK if mine else "", f.name, info)])
+            if not holder["files"]:
+                files_model.append([_("Nothing for Palm OS to download here (only other files)")])
+
+        def show_preview(path):
+            image = picture(path, *PICTURE) if holder["alive"] else None
+            if image:
+                left.add(image)
+                left.show()
+                label.set_size_request(770 - PICTURE[0] - 8, -1)
+
+        def loaded(result):
+            app, files = result
+            if not holder["alive"]:
+                return
+            holder["files"] = [f for f in files if f.name.lower().endswith(palmdb.DATABASE_SUFFIXES + (".zip",))]
+            label.set_text(app.description or _("No description"))
+            # files that are already there (installed by hand or by an earlier version) are noticed here
+            there = [f.name for f in holder["files"] if os.path.isfile(os.path.join(TARGET, f.name))]
+            if there:
+                store.record_installed(slug, there)
+                fill()
+            fill_files()
+            if app.image:
+                run(None, lambda: client.preview(app.image, preview_dir(client.cache_dir)), show_preview, quiet=True)
+        holder["refresh"] = fill_files
+
+        def file_tapped(_w):
+            i = files_view._current
+            if i is not None and i < len(holder["files"]):
+                download(slug, holder["files"][i], w, holder)
+        files_view.connect("row-activated", file_tapped)
+        w.show()
+        run(_("Loading %s…") % short(title, 30), lambda: client.app(slug), loaded)
+
+    def download(slug, file, parent, holder):
+        def fetch():
+            os.makedirs(client.cache_dir, exist_ok=True)           # not /tmp, which has 1 MB on the phone
+            with tempfile.TemporaryDirectory(prefix="palmdb-", dir=client.cache_dir) as work:
+                return palmdb.databases(client.download(file, work))
+
+        def fetched(found):
+            names = sorted(found)
+            if not names:
+                hl.info(win, _("No Palm database in %s") % file.name)
+            elif len(names) == 1:
+                install(slug, found, names, holder)
+            else:
+                pick_window(slug, found, names, holder)
+        hl.Banner(parent, _("Downloading %s…") % short(file.name, 40))
+        run(_("Downloading %s…") % short(file.name, 40), fetch, fetched)
+
+    def install(slug, found, names, holder):
+        try:
+            saved = palmdb.save_databases(found, names, TARGET)
+            store.record_installed(slug, [os.path.basename(p) for p in saved])
+        except (OSError, palmdb.PalmDBError) as error:
+            hl.info(win, _("It could not be saved: %s") % error)
+            return
+        if holder["alive"]:
+            holder["refresh"]()
+        if st["installed"]:
+            refresh()
+        else:
+            fill()
+        what = palmdb.safe_name(names[0]) if len(names) == 1 else _("%d files") % len(names)
+        hl.info(win, _("Installed: %s\nRestart PumpkinOS to see it.") % what)
+
+    def pick_window(slug, found, names, holder):
+        w = hl.Window(_("Which one?"), quit_on_close=False)
+        ls = hl.ListStore(1)
+        ls.append([_("All (%d)") % len(names)])
+        for n in names:
+            ls.append([n])
+        choice = hl.ListView(ls)
+        pa = hl.PannableArea()
+        pa.add(choice)
+        w.add(pa)
+
+        def tapped(_w):
+            i = choice._current
+            if i is not None:
+                w.destroy()
+                install(slug, found, names if i == 0 else [names[i - 1]], holder)
+        choice.connect("row-activated", tapped)
+        w.show()
+
+    # ---- menu ----
+    def update(_w=None):
+        def sync():
+            return store.sync_index(), store.sync_categories()
+
+        def synced(_result):
+            make_picker()
+            if not st["category"]:
+                refresh()
+        run(_("Updating the list of applications…"), sync, synced)
+
+    def search_site(_w=None):
+        words = entry.get_text().strip()
+        if not words:
+            hl.Banner(win, _("Write the words to search for first"))
+            return
+
+        def found(rows):
+            st["category"], st["installed"], st["query"], st["rows"], st["more"] = None, False, words, rows, False
+            fill()
+        run(_("Searching on the site…"), lambda: store.search_site(words), found)
+
+    menu = hl.AppMenu()
+    menu.add(_("Update the list"), update)
+    menu.add(_("Search on the site"), search_site)
+    menu.add(_("About"), lambda _w: hl.info(win, ABOUT % TARGET))
+    menu.show()
+    win.set_menu(menu)
+
+    def key(keyval, _state, _hw):
+        if keyval == KEY_RETURN:
+            search()
+            return True
+        return False
+
+    go.connect("clicked", search)
+    view.connect("row-activated", row_tapped)
+    entry.on_key(key)
+    hl.timeout(200, poll)
+    win.show()
+    make_picker()
+    refresh()
+    if store.index_is_old() or not store.categories():
+        update()
+    hl.main()
+
+
+if __name__ == "__main__":
+    main()

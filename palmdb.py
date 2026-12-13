@@ -12,6 +12,7 @@ import time
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 
 SITE = "https://palmdb.net"
 USER_AGENT = "palmget/0.1"
@@ -20,6 +21,9 @@ REQUEST_GAP = 1.0                      # seconds between two requests to the sit
 MAX_DOWNLOAD = 100 * 1024 * 1024
 MAX_MEMBER = 64 * 1024 * 1024
 DATABASE_SUFFIXES = (".prc", ".pdb", ".pqa")
+MAX_IMAGE = 1024 * 1024                # one preview
+MAX_PREVIEWS = 20 * 1024 * 1024        # all previews that are kept
+IMAGE_MAGIC = ((b"\xff\xd8\xff", ".jpg"), (b"\x89PNG\r\n\x1a\n", ".png"), (b"GIF8", ".gif"))
 
 
 class PalmDBError(Exception):
@@ -27,8 +31,8 @@ class PalmDBError(Exception):
 
 
 class App:
-    def __init__(self, slug, name, description=""):
-        self.slug, self.name, self.description = slug, name, description
+    def __init__(self, slug, name, description="", image=""):
+        self.slug, self.name, self.description, self.image = slug, name, description, image
 
 
 class File:
@@ -99,7 +103,7 @@ class _AppPage(html.parser.HTMLParser):
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
-        self.name = self.description = ""
+        self.name = self.description = self.image = ""
         self.files = []
         self._table = False
         self._cell = None
@@ -112,6 +116,8 @@ class _AppPage(html.parser.HTMLParser):
             self.name = attrs.get("content") or ""
         elif tag == "meta" and attrs.get("property") == "og:description":
             self.description = attrs.get("content") or ""
+        elif tag == "meta" and attrs.get("property") == "og:image":
+            self.image = attrs.get("content") or ""
         elif tag == "table" and "files" in classes:
             self._table = True
         elif self._table and tag == "tr":
@@ -154,11 +160,15 @@ class Client:
         wait = self._last + REQUEST_GAP - time.monotonic()
         if wait > 0:
             time.sleep(wait)
-        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        # compressed pages are about a fifth of the size, which counts on the phone
+        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"})
         try:
             with self._open(request, timeout=60) as response:
                 data = response.read(limit + 1)
-        except OSError as error:
+                headers = getattr(response, "headers", None)
+            if headers is not None and headers.get("Content-Encoding") == "gzip":
+                data = zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(data, limit + 1)       # stops at the limit
+        except (OSError, zlib.error) as error:
             raise PalmDBError("%s: %s" % (url, error)) from None
         finally:
             self._last = time.monotonic()
@@ -185,17 +195,33 @@ class Client:
         found = re.findall(r"<loc>%s/category/([a-z0-9-]+)</loc>" % re.escape(SITE), self._page("/sitemap.category.xml"))
         return sorted(set(found))
 
+    def listing_page(self, path, page=1):
+        """([App], number of pages) of one page of a category or a search"""
+        parser = _Listing()
+        parser.feed(self._page(path if page == 1 else "%s?page=%d" % (path, page)))
+        for app in parser.apps:
+            app.description = " ".join(app.description.split())
+        return parser.apps, parser.pages
+
     def _listing(self, path, all_pages):
         apps, page, pages = [], 1, 1
         while page <= pages:
-            parser = _Listing()
-            parser.feed(self._page(path if page == 1 else "%s?page=%d" % (path, page)))
-            apps += parser.apps
-            pages = max(pages, parser.pages) if all_pages else 1
+            found, last = self.listing_page(path, page)
+            apps += found
+            pages = max(pages, last) if all_pages else 1
             page += 1
-        for app in apps:
-            app.description = " ".join(app.description.split())
         return apps
+
+    def sitemap_apps(self):
+        """[(slug, date of the last change)] of every application, from one request"""
+        xml = self._page("/sitemap.post.xml")
+        found = []
+        for url in re.findall(r"<url>(.*?)</url>", xml, re.S):
+            slug = re.search(r"<loc>%s/app/([A-Za-z0-9][A-Za-z0-9._-]*)</loc>" % re.escape(SITE), url)
+            if slug:
+                date = re.search(r"<lastmod>([0-9-]{10})", url)
+                found.append((slug.group(1), date.group(1) if date else ""))
+        return found
 
     def category(self, name, all_pages=True):
         return self._listing("/category/" + slug_of(name), all_pages)
@@ -210,7 +236,43 @@ class Client:
         parser.feed(self._page("/app/" + slug))
         if not parser.name:
             raise PalmDBError("no application page: %s" % slug)
-        return App(slug, parser.name, " ".join(parser.description.split())), parser.files
+        image = parser.image if parser.image.startswith(SITE + "/content/files/") else ""     # only pictures the site itself serves
+        return App(slug, parser.name, " ".join(parser.description.split()), image), parser.files
+
+    def preview(self, url, directory, keep=MAX_PREVIEWS):
+        """The path of the picture of an application, downloaded once. The directory is kept under `keep` bytes, the longest unused go first."""
+        stem = hashlib.sha256(url.encode()).hexdigest()[:32]
+        os.makedirs(directory, exist_ok=True)
+        for _magic, suffix in IMAGE_MAGIC:
+            path = os.path.join(directory, stem + suffix)
+            if os.path.exists(path):
+                os.utime(path)
+                return path
+        data = self._fetch(urllib.parse.quote(url, safe=":/%()!',;=+&-._~"), MAX_IMAGE)
+        suffix = next((s for magic, s in IMAGE_MAGIC if data.startswith(magic)), None)
+        if not suffix:
+            raise PalmDBError("not a picture: %s" % url)
+        path = os.path.join(directory, stem + suffix)
+        with open(path + ".part", "wb") as f:
+            f.write(data)
+        os.replace(path + ".part", path)
+        prune(directory, keep, keep_path=path)
+        return path
+
+    def prune_pages(self):
+        """Remove the stored pages that are too old to be used again."""
+        try:
+            names = os.listdir(self.cache_dir)
+        except OSError:
+            return
+        for name in names:
+            if re.fullmatch(r"[0-9a-f]{64}\.html", name):
+                path = os.path.join(self.cache_dir, name)
+                try:
+                    if time.time() - os.path.getmtime(path) >= CACHE_SECONDS:
+                        os.remove(path)
+                except OSError:
+                    pass
 
     def download(self, file, directory):
         os.makedirs(directory, exist_ok=True)
@@ -220,6 +282,23 @@ class Client:
             f.write(data)
         os.replace(path + ".part", path)
         return path
+
+
+def prune(directory, keep, keep_path=None):
+    """Delete the oldest pictures of the directory until they take at most `keep` bytes. Only files named like ours are touched."""
+    found = []
+    for name in os.listdir(directory):
+        if re.fullmatch(r"[0-9a-f]{32}\.(jpg|png|gif)", name):
+            path = os.path.join(directory, name)
+            st = os.stat(path)
+            found.append((st.st_mtime, path, st.st_size))
+    total = sum(size for _t, _p, size in found)
+    for _t, path, size in sorted(found):
+        if total <= keep:
+            break
+        if path != keep_path:
+            os.remove(path)
+            total -= size
 
 
 def looks_like_database(data):
